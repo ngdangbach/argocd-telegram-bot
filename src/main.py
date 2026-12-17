@@ -27,7 +27,7 @@ logging.basicConfig(
 logger = logging.getLogger("argocd-telegram-bot")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-ARGOCD_URL = os.getenv("ARGOCD_URL", "https://argocd.internal.ih1.thinklabs.com.vn").rstrip("/")
+ARGOCD_URL = os.getenv("ARGOCD_URL", "").rstrip("/")
 
 if not TELEGRAM_BOT_TOKEN:
     logger.warning("WARNING: TELEGRAM_BOT_TOKEN is not set! Bot will not be able to interact with Telegram.")
@@ -297,7 +297,7 @@ async def get_synced_pods(app_name: str, namespace: str, error_message: Optional
 # -------------------------------------------------------------
 # Telegram Bot Command Processing
 # -------------------------------------------------------------
-HELP_TEXT = """🤖 <b>ArgoCD Notification Bot (ih1)</b>
+HELP_TEXT = """🤖 <b>ArgoCD Notification Bot</b>
 
 <b>Danh sách lệnh:</b>
 • <code>/namespaces</code> (hoặc <code>/ns</code>) : Xem các namespace đang có trên ArgoCD.
@@ -552,7 +552,7 @@ async def handle_argocd_webhook(payload: ArgoWebhookPayload):
     argo_app_url = f"{ARGOCD_URL}/applications/{app_name}"
 
     lines = [
-        f"{header_icon} <b>ArgoCD ih1 · {status_title}</b>",
+        f"{header_icon} <b>ArgoCD · {status_title}</b>",
         "",
         f"🏷 <b>Namespace:</b> <code>{html.escape(namespace)}</code>",
         f"{status_icon} <b>Status:</b> {html.escape(sync_status)} · {html.escape(health_status)}",
