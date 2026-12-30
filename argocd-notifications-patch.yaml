@@ -21,7 +21,8 @@ data:
         "health_status": "{{.app.status.health.status}}",
         "revision": "{{.app.status.sync.revision}}",
         "message": "{{.app.status.operationState.message}}",
-        "phase": "{{.app.status.operationState.phase}}"
+        "phase": "{{.app.status.operationState.phase}}",
+        "finished_at": "{{.app.status.operationState.finishedAt}}"
       }
 
   # Tự động gửi tất cả sự kiện sang bot để bot tự phân luồng theo namespace

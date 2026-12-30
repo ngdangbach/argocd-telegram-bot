@@ -2,7 +2,7 @@ import os
 import asyncio
 import logging
 import html
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 
@@ -28,6 +28,8 @@ logger = logging.getLogger("argocd-telegram-bot")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ARGOCD_URL = os.getenv("ARGOCD_URL", "https://argocd.internal.ih1.thinklabs.com.vn").rstrip("/")
+TZ_OFFSET_HOURS = int(os.getenv("TZ_OFFSET_HOURS", "7"))
+LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
 
 if not TELEGRAM_BOT_TOKEN:
     logger.warning("WARNING: TELEGRAM_BOT_TOKEN is not set! Bot will not be able to interact with Telegram.")
@@ -51,6 +53,8 @@ class ArgoWebhookPayload(BaseModel):
     pod_name: Optional[str] = None
     pod: Optional[str] = None
     pods: Optional[Any] = None
+    finished_at: Optional[str] = None
+    timestamp: Optional[str] = None
 
 
 BOT_COMMANDS = [
@@ -150,6 +154,35 @@ async def get_argocd_namespaces() -> Dict[str, List[str]]:
     return result
 
 
+IGNORED_INFRA_KEYWORDS = (
+    "redis",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "mariadb",
+    "mongo",
+    "mongodb",
+    "rabbitmq",
+    "minio",
+    "haproxy",
+    "kafka",
+    "zookeeper",
+    "elasticsearch",
+    "opensearch",
+)
+
+
+def is_infra_workload(workload_name: str, app_name: str) -> bool:
+    """Kiểm tra xem workload có phải thành phần hạ tầng/database/cache đi kèm cần loại trừ không."""
+    name_lower = workload_name.lower()
+    app_lower = app_name.lower()
+
+    for kw in IGNORED_INFRA_KEYWORDS:
+        if name_lower == kw or name_lower.startswith(f"{kw}-") or name_lower.endswith(f"-{kw}") or f"-{kw}-" in name_lower:
+            if not (app_lower == kw or app_lower.startswith(f"{kw}-") or f"-{kw}-" in app_lower):
+                return True
+    return False
+
 async def get_synced_pods(app_name: str, namespace: str, error_message: Optional[str] = None) -> List[str]:
     """Lấy danh sách các Pod thực tế của các workload (Deployment/StatefulSet) thực sự được sync/cập nhật."""
     token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token"
@@ -162,16 +195,25 @@ async def get_synced_pods(app_name: str, namespace: str, error_message: Optional
             token = f.read().strip()
         headers = {"Authorization": f"Bearer {token}"}
 
-        # 1. Truy vấn Application từ ArgoCD để lấy danh sách workload vừa được sync
+        # 1. Truy vấn Application từ ArgoCD để lấy danh sách workload vừa được sync và thời điểm sync
         argo_url = f"https://kubernetes.default.svc/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/{app_name}"
         changed_workloads = []
         all_workloads = []
+        sync_time: Optional[datetime] = None
 
         async with httpx.AsyncClient(verify=ca_file, timeout=5.0) as client:
             resp = await client.get(argo_url, headers=headers)
             if resp.status_code == 200:
                 app_data = resp.json()
-                sync_res = app_data.get("status", {}).get("operationState", {}).get("syncResult", {}).get("resources", [])
+                op_state = app_data.get("status", {}).get("operationState", {})
+                started_at_str = op_state.get("startedAt")
+                if started_at_str:
+                    try:
+                        sync_time = datetime.fromisoformat(started_at_str.replace("Z", "+00:00"))
+                    except Exception:
+                        pass
+
+                sync_res = op_state.get("syncResult", {}).get("resources", [])
                 if not sync_res:
                     sync_res = app_data.get("status", {}).get("resources", [])
 
@@ -189,10 +231,14 @@ async def get_synced_pods(app_name: str, namespace: str, error_message: Optional
                                 changed_workloads.append(name)
 
             # Ưu tiên lấy những workload thực sự thay đổi trong lần sync này.
-            # Nếu tất cả đều "unchanged" (ví dụ manual sync không đổi manifest), mới lấy all_workloads
             target_workloads = changed_workloads if changed_workloads else all_workloads
             if not target_workloads:
                 return []
+
+            # Lọc bỏ các workload hạ tầng (redis, db, proxy...) nếu app có chứa các workload ứng dụng khác
+            app_workloads = [w for w in target_workloads if not is_infra_workload(w, app_name)]
+            if app_workloads:
+                target_workloads = app_workloads
 
             # 2. Truy vấn danh sách Pods trong namespace đích để map tên Pod thực tế
             pod_url = f"https://kubernetes.default.svc/api/v1/namespaces/{namespace}/pods"
@@ -200,11 +246,19 @@ async def get_synced_pods(app_name: str, namespace: str, error_message: Optional
             if resp_pod.status_code == 200:
                 pod_data = resp_pod.json()
                 all_pods = []
+                pod_created_times = {}
+
                 for p in pod_data.get("items", []):
                     p_name = p.get("metadata", {}).get("name", "")
                     phase = p.get("status", {}).get("phase", "")
                     if p_name and phase in ["Running", "Pending", "ContainerCreating", "CrashLoopBackOff"]:
                         all_pods.append(p_name)
+                        created_str = p.get("metadata", {}).get("creationTimestamp", "")
+                        if created_str:
+                            try:
+                                pod_created_times[p_name] = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+                            except Exception:
+                                pass
 
                 # Nếu có thông báo lỗi chỉ đích danh 1 pod (vd: "in pod backend-dev-6bc58b755c-hgs8p")
                 if error_message:
@@ -220,6 +274,17 @@ async def get_synced_pods(app_name: str, namespace: str, error_message: Optional
                             if p not in matched_pods:
                                 matched_pods.append(p)
                             break
+
+                # Lọc theo thời gian tạo: nếu có pod mới được sinh ra trong đợt sync này
+                # (tính từ 5 phút trước khi sync_time bắt đầu), chỉ lấy những pod mới tạo đó
+                if sync_time:
+                    threshold = sync_time - timedelta(minutes=5)
+                    recently_created_pods = [
+                        p for p in matched_pods 
+                        if p in pod_created_times and pod_created_times[p] >= threshold
+                    ]
+                    if recently_created_pods:
+                        return sorted(recently_created_pods)
 
                 return sorted(matched_pods)
     except Exception as e:
@@ -427,6 +492,24 @@ async def healthz():
     return {"status": "ok"}
 
 
+def format_event_timestamp(raw_timestamp: Optional[str] = None) -> str:
+    """Chuyển đổi timestamp ISO-8601 sang múi giờ local, fallback về thời điểm hiện tại."""
+    dt: Optional[datetime] = None
+    if raw_timestamp:
+        cleaned = raw_timestamp.strip()
+        if cleaned and cleaned.lower() not in ("none", "null", "<no value>"):
+            try:
+                parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                dt = parsed.astimezone(LOCAL_TZ)
+            except ValueError:
+                logger.warning(f"Invalid timestamp format received: {raw_timestamp}")
+    if dt is None:
+        dt = datetime.now(LOCAL_TZ)
+    return f"{dt.strftime('%d/%m/%Y %H:%M:%S')} UTC{TZ_OFFSET_HOURS:+d}"
+
+
 @app.post("/webhook/argocd", status_code=status.HTTP_200_OK)
 async def handle_argocd_webhook(payload: ArgoWebhookPayload):
     app_name = payload.app_name or "unknown"
@@ -455,20 +538,23 @@ async def handle_argocd_webhook(payload: ArgoWebhookPayload):
     # Biểu tượng trạng thái
     if is_failed:
         header_icon = "🚨"
-        status_title = "DEPLOYMENT / SYNC THẤT BẠI"
+        status_title = "Deployment thất bại"
+        status_icon = "❌"
     elif sync_status.lower() == "synced" and health_status.lower() == "healthy":
         header_icon = "🚀"
-        status_title = "DEPLOYMENT THÀNH CÔNG"
+        status_title = "Deployment thành công"
+        status_icon = "✅"
     else:
         header_icon = "🔄"
-        status_title = f"CẬP NHẬT TRẠNG THÁI ({sync_status})"
+        status_title = f"Cập nhật trạng thái ({sync_status})"
+        status_icon = "🔄"
 
     # Lấy thông tin Pods từ payload hoặc tự động query K8s API
     pod_list = []
     if payload.pod_name:
         pod_list.append(str(payload.pod_name).strip())
     elif payload.pod:
-        pod_list.append(str(payload.pod).strip())
+        pod_list.append(str(payload.pod_name or payload.pod).strip())
     elif payload.pods:
         if isinstance(payload.pods, list):
             pod_list.extend([str(p).strip() for p in payload.pods if p])
@@ -478,36 +564,31 @@ async def handle_argocd_webhook(payload: ArgoWebhookPayload):
     if not pod_list and app_name and namespace:
         pod_list = await get_synced_pods(app_name, namespace, error_message=message)
 
+    event_time = format_event_timestamp(payload.finished_at or payload.timestamp)
+
     # Format message HTML
-    short_rev = revision[:7] if len(revision) >= 7 else revision
     argo_app_url = f"{ARGOCD_URL}/applications/{app_name}"
 
     lines = [
-        f"{header_icon} <b>ArgoCD ih1: {status_title}</b>",
+        f"{header_icon} <b>ArgoCD ih1 · {status_title}</b>",
         "",
-        f"📦 <b>Ứng dụng:</b> <code>{html.escape(app_name)}</code>",
         f"🏷 <b>Namespace:</b> <code>{html.escape(namespace)}</code>",
+        f"{status_icon} <b>Status:</b> {html.escape(sync_status)} · {html.escape(health_status)}",
+        f"🕒 <b>Thời gian:</b> <code>{html.escape(event_time)}</code>",
     ]
 
     if pod_list:
-        if len(pod_list) == 1:
-            lines.append(f"🐳 <b>Pod vừa sync:</b> <code>{html.escape(pod_list[0])}</code>")
-        else:
-            pods_formatted = ", ".join([f"<code>{html.escape(p)}</code>" for p in pod_list])
-            lines.append(f"🐳 <b>Pods vừa sync:</b> {pods_formatted}")
+        pod_title = "Pod đã cập nhật" if len(pod_list) == 1 else "Pods đã cập nhật"
+        lines.append("")
+        lines.append(f"📦 <b>{pod_title}:</b>")
+        for p in pod_list:
+            lines.append(f"<code>{html.escape(p)}</code>")
 
-    lines.extend([
-        f"📁 <b>Project:</b> <code>{html.escape(project)}</code>",
-        f"⚙️ <b>Sync:</b> <code>{html.escape(sync_status)}</code> | 🩺 <b>Health:</b> <code>{html.escape(health_status)}</code>"
-    ])
-
-    if short_rev:
-        lines.append(f"🔖 <b>Commit:</b> <code>{html.escape(short_rev)}</code>")
-
-    if message and message.strip() and message.strip().lower() != "none":
+    if is_failed and message and message.strip() and message.strip().lower() != "none":
         clean_msg = message.strip()
         if len(clean_msg) > 300:
             clean_msg = clean_msg[:300] + "..."
+        lines.append("")
         lines.append(f"📝 <b>Chi tiết:</b>\n<pre>{html.escape(clean_msg)}</pre>")
 
     msg_text = "\n".join(lines)
